@@ -17,7 +17,7 @@ pub use missing::unimplemented_selectors;
 use crate::dyld::{host_fn_trampoline, Dyld};
 use crate::{frameworks, HostFn, Machine};
 use appemulon_cpu::GuestPtr;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub type Id = u32;
 pub type Class = u32;
@@ -88,6 +88,19 @@ pub struct ObjC {
     cxx_chains: HashMap<Class, (Vec<GuestPtr>, Vec<GuestPtr>)>,
     pub guest_cache: guest_cache::State,
     pub added_properties: HashMap<Class, Vec<GuestPtr>>,
+    #[serde(skip)]
+    pub alloc_sites: HashMap<Id, (GuestPtr, u32)>,
+    #[serde(skip)]
+    pub recent_freed: VecDeque<FreedRecord>,
+}
+
+pub struct FreedRecord {
+    pub obj: Id,
+    pub class: String,
+    pub alloc_lr: GuestPtr,
+    pub alloc_tid: u32,
+    pub freed_lr: GuestPtr,
+    pub freed_tid: u32,
 }
 
 impl ObjC {
@@ -510,6 +523,9 @@ pub fn alloc_object(m: &mut Machine, cls: Class) -> Id {
     m.mem_mut().fill(obj, 0, size);
     m.mem_mut().write_u32(obj, cls);
     m.objc.refcounts.insert(obj, 1);
+    let alloc_lr = m.cpu.lr();
+    let alloc_tid = crate::thread::current_id(m);
+    m.objc.alloc_sites.insert(obj, (alloc_lr, alloc_tid));
     cxx_construct(m, obj, cls);
     obj
 }
@@ -524,6 +540,7 @@ pub fn construct_instance(m: &mut Machine, cls: Class, obj: Id) -> Id {
 pub fn destruct_instance(m: &mut Machine, obj: Id) {
     cxx_destruct(m, obj);
     m.objc.refcounts.remove(&obj);
+    m.objc.alloc_sites.remove(&obj);
     m.objc.host_data.remove(&obj);
     if let Some(assoc) = m.objc.associated.remove(&obj) {
         for (v, retained) in assoc.into_values() {
@@ -540,16 +557,34 @@ pub fn alloc_object_extra(m: &mut Machine, cls: Class, extra: u32) -> Id {
     m.mem_mut().fill(obj, 0, size);
     m.mem_mut().write_u32(obj, cls);
     m.objc.refcounts.insert(obj, 1);
+    let alloc_lr = m.cpu.lr();
+    let alloc_tid = crate::thread::current_id(m);
+    m.objc.alloc_sites.insert(obj, (alloc_lr, alloc_tid));
     cxx_construct(m, obj, cls);
     obj
 }
 
 pub fn free_object(m: &mut Machine, obj: Id) {
+    let freed_name = m.objc.classes.get(&isa(m, obj)).map(|c| c.name.clone()).unwrap_or_else(|| "?".to_string());
+    let freed_lr = m.cpu.lr();
+    let freed_tid = crate::thread::current_id(m);
+    let (alloc_lr, alloc_tid) = m.objc.alloc_sites.remove(&obj).unwrap_or((0, 0));
     if m.options.trace {
-        let name = m.objc.classes.get(&isa(m, obj)).map(|c| c.name.clone()).unwrap_or_default();
-        crate::libc::write_stderr(format!("[trace] free {name} {obj:#x}
-").as_bytes());
+        crate::libc::write_stderr(
+            format!("[trace] free {freed_name} {obj:#x} (alloc_lr={alloc_lr:#x}/T{alloc_tid}, freed_lr={freed_lr:#x}/T{freed_tid})\n").as_bytes(),
+        );
     }
+    if m.objc.recent_freed.len() >= 1024 {
+        m.objc.recent_freed.pop_front();
+    }
+    m.objc.recent_freed.push_back(FreedRecord {
+        obj,
+        class: freed_name,
+        alloc_lr,
+        alloc_tid,
+        freed_lr,
+        freed_tid,
+    });
     cxx_destruct(m, obj);
     m.objc.refcounts.remove(&obj);
     m.objc.host_data.remove(&obj);
@@ -621,9 +656,42 @@ pub fn receiver_lookup(m: &mut Machine, recv: Id, sel: Sel) -> GuestPtr {
     }
     let cls = isa(m, recv);
     if !m.objc.classes.contains_key(&cls) {
+        let sname = sel_name(m, sel);
+        let (prev, alloc_lr, freed_lr) = match m.objc.recent_freed.iter().rev().find(|r| r.obj == recv) {
+            Some(r) => (
+                format!("{} (alloc_lr={:#x}/T{}, freed_lr={:#x}/T{})", r.class, r.alloc_lr, r.alloc_tid, r.freed_lr, r.freed_tid),
+                r.alloc_lr,
+                r.freed_lr,
+            ),
+            None => ("none".to_string(), 0, 0),
+        };
+        let alloc_sym = if alloc_lr != 0 { m.dyld.describe_addr(alloc_lr) } else { String::new() };
+        let freed_sym = if freed_lr != 0 { m.dyld.describe_addr(freed_lr) } else { String::new() };
+        let syms = if !alloc_sym.is_empty() || !freed_sym.is_empty() {
+            format!(", alloc_sym={alloc_sym}, freed_sym={freed_sym}")
+        } else {
+            String::new()
+        };
+        let rc = m.objc.refcounts.get(&recv).copied();
+        let has_host = m.objc.host_data.contains_key(&recv);
+        let preview = if m.mem().is_valid(recv, 16) {
+            let len = if m.mem().is_valid(recv, 32) { 32 } else { 16 };
+            let sample = m.mem().bytes(recv, len).to_vec();
+            let end = sample.iter().position(|&b| b == 0).unwrap_or(sample.len());
+            if end > 0 && sample[..end].iter().all(|&b| (0x20..0x7f).contains(&b)) {
+                format!("cstr=\"{}\"", String::from_utf8_lossy(&sample[..end]))
+            } else {
+                let w0 = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                let w1 = u32::from_le_bytes([sample[4], sample[5], sample[6], sample[7]]);
+                let w2 = u32::from_le_bytes([sample[8], sample[9], sample[10], sample[11]]);
+                let w3 = u32::from_le_bytes([sample[12], sample[13], sample[14], sample[15]]);
+                format!("words=[{w0:#x},{w1:#x},{w2:#x},{w3:#x}]")
+            }
+        } else {
+            "unreadable".to_string()
+        };
         m.crash(&format!(
-            "message {} sent to invalid object {recv:#x} (isa {cls:#x})",
-            sel_name(m, sel)
+            "message {sname} sent to invalid object {recv:#x} (isa {cls:#x}, prev_freed={prev}{syms}, rc={rc:?}, host_data={has_host}, {preview})"
         ));
     }
     if m.objc.classes.get(&cls).is_some_and(|c| c.is_meta) {

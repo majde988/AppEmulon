@@ -1,6 +1,5 @@
 use crate::objc;
 use crate::objc::alloc_object;
-use crate::objc::autorelease;
 use crate::objc::msg;
 use crate::objc::ClassTemplate;
 use crate::objc::Class;
@@ -195,11 +194,18 @@ pub(crate) fn stable_uuid(m: &mut Machine, key: &[u8]) -> Id {
         ((b >> 48) as u16 & 0x3fff) | 0x8000,
         b & 0xffff_ffff_ffff
     );
+    if let Some(&cached) = m.fw.uikit.cached_uuids.get(&text) {
+        return cached;
+    }
     let s = super::super::foundation::string::new_autoreleased(m, &text);
     let cls = objc::class_named(m, "NSUUID");
     let u = alloc_object(m, cls);
     let u = msg(m, u, "initWithUUIDString:", &[s]);
-    autorelease(m, u)
+    if u != NIL {
+        m.objc.refcounts.remove(&u);
+        m.fw.uikit.cached_uuids.insert(text, u);
+    }
+    u
 }
 
 fn device_battery_monitoring(m: &mut Machine) {

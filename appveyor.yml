@@ -1,0 +1,28 @@
+image: Visual Studio 2022
+
+environment:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+cache:
+  - '%USERPROFILE%\.cargo\registry'
+  - '%USERPROFILE%\.cargo\git'
+
+install:
+  - choco install nasm -y --no-progress
+  - ps: $env:PATH += ";C:\Program Files\NASM"
+  - curl -sSf -o rustup-init.exe https://win.rustup.rs/x86_64
+  - rustup-init.exe -y --default-toolchain stable --profile minimal
+  - set PATH=%USERPROFILE%\.cargo\bin;C:\Program Files\NASM;%PATH%
+
+build_script:
+  - cargo build --release --locked --bin appemulon
+
+test: off
+
+artifacts:
+  - path: target\release\appemulon.exe
+    name: appemulon-windows-x64

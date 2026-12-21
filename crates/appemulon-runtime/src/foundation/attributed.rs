@@ -1,4 +1,4 @@
-use super::string::{new_autoreleased, to_rust, utf16};
+use super::string::{new_autoreleased, to_rust, try_to_rust, utf16};
 use crate::objc::{self, alloc_object, autorelease, free_object, msg, ClassTemplate, Class, Id, Sel, NIL};
 use crate::Machine;
 use appemulon_cpu::GuestPtr;
@@ -72,7 +72,13 @@ fn i_init_string_attrs(m: &mut Machine) {
     if s == NIL {
         objc::raise_exception(m, "NSInvalidArgumentException", "NSConcreteAttributedString initWithString:attributes:: nil value");
     }
-    let t = to_rust(m, s);
+    let t = match try_to_rust(m, s) {
+        Some(text) => text,
+        None => {
+            eprintln!("[warn] -[NSAttributedString initWithString:attributes:]: NSString {s:#x} has no string contents; using empty string");
+            String::new()
+        }
+    };
     init_with(m, this, &t, attrs);
     m.ret_u32(this);
 }

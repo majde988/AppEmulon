@@ -643,6 +643,8 @@ const_str!(k_proxy_pac_key, "kCFProxyAutoConfigurationURLKey", "kCFProxyAutoConf
 
 const_str!(k_proxy_http, "kCFProxyTypeHTTP", "kCFProxyTypeHTTP");
 
+const_str!(k_proxy_ftp, "kCFProxyTypeFTP", "kCFProxyTypeFTP");
+
 const_str!(k_proxy_https, "kCFProxyTypeHTTPS", "kCFProxyTypeHTTPS");
 
 const_str!(k_proxies_pac_enable, "kCFNetworkProxiesProxyAutoConfigEnable", "ProxyAutoConfigEnable");
@@ -910,6 +912,7 @@ pub const DATA: &[(&str, DataFn)] = &[
     ("_kCFProxyPortNumberKey", k_proxy_port_key),
     ("_kCFProxyAutoConfigurationURLKey", k_proxy_pac_key),
     ("_kCFProxyTypeHTTP", k_proxy_http),
+    ("_kCFProxyTypeFTP", k_proxy_ftp),
     ("_kCFNetworkProxiesHTTPEnable", k_proxies_http_enable),
     ("_kCFNetworkProxiesProxyAutoConfigEnable", k_proxies_pac_enable),
     ("_kCFNetworkProxiesProxyAutoConfigURLString", k_proxies_pac_url),

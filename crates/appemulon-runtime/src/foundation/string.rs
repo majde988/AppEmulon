@@ -39,6 +39,40 @@ pub fn with_class(m: &mut Machine, class: &str, sel: &str, args: &[u32]) -> Id {
     msg(m, cls, sel, args)
 }
 
+pub fn try_to_rust(m: &mut Machine, id: Id) -> Option<String> {
+    if id == NIL {
+        return Some(String::new());
+    }
+    if let Some(d) = m.objc.host::<StringData>(id) {
+        return Some(d.s.clone());
+    }
+    let cls = isa(m, id);
+    if cls == constant_string_class(m) {
+        let flags = m.mem().read_u32(id + 4);
+        let ptr = m.mem().read_u32(id + 8);
+        let len = m.mem().read_u32(id + 12);
+        if flags & 0x10 != 0 || flags == 0x7d0 {
+            let units: Vec<u16> = (0..len).map(|i| m.mem().read_u16(ptr + i * 2)).collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+        let bytes = m.mem().bytes(ptr, len).to_vec();
+        return Some(match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
+        });
+    }
+    if !objc::is_kind_of(m, id, "NSString") {
+        return None;
+    }
+    let s = objc::sel(m, "UTF8String");
+    let ours = objc::class_named(m, "NSString");
+    if m.objc.lookup_imp(cls, s) == m.objc.lookup_imp(ours, s) {
+        return None;
+    }
+    let p = msg(m, id, "UTF8String", &[]);
+    Some(if p == 0 { String::new() } else { m.mem().cstr(p) })
+}
+
 pub fn to_rust(m: &mut Machine, id: Id) -> String {
     if id == NIL {
         return String::new();
@@ -70,7 +104,22 @@ pub fn to_rust(m: &mut Machine, id: Id) -> String {
     let s = objc::sel(m, "UTF8String");
     let ours = objc::class_named(m, "NSString");
     if m.objc.lookup_imp(cls, s) == m.objc.lookup_imp(ours, s) {
-        m.crash(&format!("{} instance {id:#x} has no string contents (it was freed or never initialized)", m.objc.class_name(cls)));
+        let (prev, alloc_lr, freed_lr) = match m.objc.recent_freed.iter().rev().find(|r| r.obj == id) {
+            Some(r) => (
+                format!("{} (alloc_lr={:#x}/T{}, freed_lr={:#x}/T{})", r.class, r.alloc_lr, r.alloc_tid, r.freed_lr, r.freed_tid),
+                r.alloc_lr,
+                r.freed_lr,
+            ),
+            None => ("none".to_string(), 0, 0),
+        };
+        let alloc_sym = if alloc_lr != 0 { m.dyld.describe_addr(alloc_lr) } else { String::new() };
+        let freed_sym = if freed_lr != 0 { m.dyld.describe_addr(freed_lr) } else { String::new() };
+        let syms = if !alloc_sym.is_empty() || !freed_sym.is_empty() {
+            format!(", alloc_sym={alloc_sym}, freed_sym={freed_sym}")
+        } else {
+            String::new()
+        };
+        m.crash(&format!("{} instance {id:#x} has no string contents (it was freed or never initialized; prev_freed={prev}{syms})", m.objc.class_name(cls)));
     }
     let p = msg(m, id, "UTF8String", &[]);
     if p == 0 {
@@ -1251,6 +1300,26 @@ fn int_value(m: &mut Machine) {
     m.ret_i32(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
 }
 
+fn uint_value(m: &mut Machine) {
+    let (this, _sel): (Id, Sel) = m.args();
+    let s = to_rust(m, this);
+    let p = numeric_prefix(&s);
+    let v: u32 = if let Ok(u) = p.parse::<u64>() {
+        u.min(u32::MAX as u64) as u32
+    } else {
+        p.parse::<i64>().unwrap_or(0) as u32
+    };
+    m.ret_u32(v);
+}
+
+fn unsigned_long_long_value(m: &mut Machine) {
+    let (this, _sel): (Id, Sel) = m.args();
+    let s = to_rust(m, this);
+    let p = numeric_prefix(&s);
+    let v: u64 = p.parse::<u64>().unwrap_or_else(|_| p.parse::<i64>().unwrap_or(0) as u64);
+    m.ret_u64(v);
+}
+
 fn long_long_value(m: &mut Machine) {
     let (this, _sel): (Id, Sel) = m.args();
     let s = to_rust(m, this);
@@ -1606,7 +1675,11 @@ const STRING_INSTANCE_METHODS: &[(&str, crate::HostFn)] = &[
     ("capitalizedString", capitalized),
     ("intValue", int_value),
     ("integerValue", int_value),
+    ("unsignedIntValue", uint_value),
+    ("unsignedIntegerValue", uint_value),
+    ("unsignedLongValue", uint_value),
     ("longLongValue", long_long_value),
+    ("unsignedLongLongValue", unsigned_long_long_value),
     ("doubleValue", double_value),
     ("floatValue", float_value),
     ("boolValue", bool_value),

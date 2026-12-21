@@ -175,6 +175,7 @@ fn lookup(m: &mut Machine, this: Id, key: Id) -> Id {
 fn object_for_key(m: &mut Machine) {
     let (this, _sel, key): (Id, Sel, Id) = m.args();
     let r = lookup(m, this, key);
+    let r = if r != NIL { let retained = objc::retain(m, r); objc::autorelease(m, retained) } else { NIL };
     m.ret_u32(r);
 }
 
@@ -182,7 +183,8 @@ fn typed<T: 'static>(m: &mut Machine, this: Id, key: Id, class: &str) -> Id {
     let v = lookup(m, this, key);
     let _ = std::marker::PhantomData::<T>;
     if v != NIL && objc::is_kind_of(m, v, class) {
-        v
+        let retained = objc::retain(m, v);
+        objc::autorelease(m, retained)
     } else {
         NIL
     }
@@ -194,7 +196,8 @@ fn string_for_key(m: &mut Machine) {
     let r = if v == NIL {
         NIL
     } else if objc::is_kind_of(m, v, "NSString") {
-        v
+        let retained = objc::retain(m, v);
+        objc::autorelease(m, retained)
     } else if objc::is_kind_of(m, v, "NSNumber") {
         objc::msg(m, v, "stringValue", &[])
     } else {
@@ -472,6 +475,12 @@ fn kvs_set(m: &mut Machine, key: Id, value: Id) {
 fn kvs_object(m: &mut Machine) {
     let (_this, _sel, key): (Id, Sel, Id) = m.args();
     let r = kvs_lookup(m, key);
+    let r = if r != NIL {
+        let retained = objc::retain(m, r);
+        objc::autorelease(m, retained)
+    } else {
+        NIL
+    };
     m.ret_u32(r);
 }
 

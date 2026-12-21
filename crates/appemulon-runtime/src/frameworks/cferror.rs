@@ -21,11 +21,14 @@ macro_rules! const_str {
 
 const_str!(k_error_cfnetwork, "kCFErrorDomainCFNetwork", "kCFErrorDomainCFNetwork");
 const_str!(k_error_osstatus, "kCFErrorDomainOSStatus", "NSOSStatusErrorDomain");
+const_str!(k_error_posix, "kCFErrorDomainPOSIX", "NSPOSIXErrorDomain");
 
 pub const DATA: &[(&str, DataFn)] = &[
     ("_kCFErrorDomainCFNetwork", k_error_cfnetwork),
     ("_kCFErrorDomainOSStatus", k_error_osstatus),
+    ("_kCFErrorDomainPOSIX", k_error_posix),
     ("_kCFErrorDescriptionKey", s_error_description),
+    ("_kCFErrorLocalizedDescriptionKey", s_error_localized_description),
 ];
 
 fn error_create(m: &mut Machine) {
@@ -75,6 +78,10 @@ fn error_copy_user_info(m: &mut Machine) {
 
 fn s_error_description(m: &mut Machine) -> GuestPtr {
     string_cell(m, "NSDescription")
+}
+
+fn s_error_localized_description(m: &mut Machine) -> GuestPtr {
+    string_cell(m, "NSLocalizedDescription")
 }
 
 pub const FUNCTIONS: &[(&str, HostFn)] = &[

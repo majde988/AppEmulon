@@ -234,6 +234,8 @@ pub struct State {
     pub user_orientation: Option<i32>,
     pub orientation_notifications: u32,
     pub identifier_manager: Id,
+    #[serde(default)]
+    pub cached_uuids: std::collections::BTreeMap<String, Id>,
     pub value_transformers: std::collections::BTreeMap<String, Id>,
     pub tilt: f32,
     pub lean: (f32, f32),
@@ -340,6 +342,7 @@ notification_symbols! {
     orientation_did_change => "UIDeviceOrientationDidChangeNotification",
     status_bar_orientation_key => "UIApplicationStatusBarOrientationUserInfoKey",
     ca_disable_actions => "disableActions",
+    ca_animation_duration => "animationDuration",
     did_become_active => "UIApplicationDidBecomeActiveNotification",
     will_resign_active => "UIApplicationWillResignActiveNotification",
     did_enter_background => "UIApplicationDidEnterBackgroundNotification",
@@ -427,6 +430,7 @@ pub const DATA: &[(&str, DataFn)] = &[
     ("_UIDeviceOrientationDidChangeNotification", orientation_did_change),
     ("_UIApplicationStatusBarOrientationUserInfoKey", status_bar_orientation_key),
     ("_kCATransactionDisableActions", ca_disable_actions),
+    ("_kCATransactionAnimationDuration", ca_animation_duration),
     ("_UIApplicationDidBecomeActiveNotification", did_become_active),
     ("_UIApplicationWillResignActiveNotification", will_resign_active),
     ("_UIApplicationDidEnterBackgroundNotification", did_enter_background),
@@ -729,6 +733,7 @@ pub fn set_device_orientation(m: &mut Machine, o: i32) {
         return;
     }
     m.fw.uikit.device_orientation = o;
+    m.fw.uikit.compositor.direct_fit = None;
     let (dw, dh) = display_size(m);
     let s = screen_scale();
     let (w, h) = ((dw * s) as u32, (dh * s) as u32);
@@ -755,6 +760,9 @@ pub fn display_size_in(device_orientation: i32) -> (f32, f32) {
 }
 
 pub fn screen_to_display(m: &Machine, x: f32, y: f32) -> (f32, f32) {
+    if let Some(fit) = m.fw.uikit.compositor.direct_fit {
+        return fit.to_display(x, y);
+    }
     let b = screen_bounds();
     match m.fw.uikit.device_orientation {
         3 => (y, b.w - x),
@@ -765,6 +773,9 @@ pub fn screen_to_display(m: &Machine, x: f32, y: f32) -> (f32, f32) {
 }
 
 pub fn display_to_screen(m: &Machine, x: f32, y: f32) -> (f32, f32) {
+    if let Some(fit) = m.fw.uikit.compositor.direct_fit {
+        return fit.to_screen(x, y);
+    }
     let b = screen_bounds();
     match m.fw.uikit.device_orientation {
         3 => (b.w - y, x),

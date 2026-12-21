@@ -30,6 +30,7 @@ const F_OCT: u32 = 64;
 const F_SHOWBASE: u32 = 512;
 const F_SHOWPOS: u32 = 2048;
 const F_SKIPWS: u32 = 4096;
+const F_UNITBUF: u32 = 8192;
 const F_UPPERCASE: u32 = 16384;
 const F_FIXED: u32 = 4;
 const F_SCIENTIFIC: u32 = 256;
@@ -276,9 +277,18 @@ const FILEBUF_FILE: u32 = 76;
 
 fn basic_file_is_open(m: &mut Machine) {
     let (this,): (GuestPtr,) = m.args();
-    let ios = host_ios_of_buf(m, this - FILEBUF_FILE, "__basic_file::is_open");
-    let open = matches!(m.fw.cxx.streams.by_ios.get(&ios).map(|s| &s.backing), Some(Backing::File { file: Some(_) }));
+    let open = buf_is_open(m, this.wrapping_sub(FILEBUF_FILE));
     m.ret_bool(open);
+}
+
+fn basic_file_dtor(m: &mut Machine) {
+    let (this,): (GuestPtr,) = m.args();
+    if let Some(ios) = m.fw.cxx.streams.buf_to_ios.get(&this.wrapping_sub(FILEBUF_FILE)).copied() {
+        if let Some(Backing::File { file }) = m.fw.cxx.streams.by_ios.get_mut(&ios).map(|s| &mut s.backing) {
+            file.take();
+        }
+    }
+    m.ret_u32(this);
 }
 
 fn hsb_d1(m: &mut Machine) {
@@ -945,6 +955,42 @@ fn numpunct_wchar_facet(m: &mut Machine) -> GuestPtr {
     f
 }
 
+fn np_c_truename(m: &mut Machine) {
+    let (dest, (_this,)): (GuestPtr, (GuestPtr,)) = m.args_stret();
+    cxxstr::construct(m, dest, b"true");
+}
+
+fn np_c_falsename(m: &mut Machine) {
+    let (dest, (_this,)): (GuestPtr, (GuestPtr,)) = m.args_stret();
+    cxxstr::construct(m, dest, b"false");
+}
+
+fn numpunct_char_facet(m: &mut Machine) -> GuestPtr {
+    let slots: [(&str, HostFn); 7] = [
+        ("std::numpunct<char>::~numpunct()", facet_d1),
+        ("std::numpunct<char>::~numpunct() deleting", facet_d0),
+        ("std::numpunct<char>::do_decimal_point", np_decimal),
+        ("std::numpunct<char>::do_thousands_sep", np_thousands),
+        ("std::numpunct<char>::do_grouping", np_grouping),
+        ("std::numpunct<char>::do_truename", np_c_truename),
+        ("std::numpunct<char>::do_falsename", np_c_falsename),
+    ];
+    let vt = slot_vtable(m, &slots);
+    let f = m.alloc_static(64);
+    m.mem_mut().fill(f, 0, 64);
+    m.mem_mut().write_u32(f, vt);
+    m.mem_mut().write_u32(f + 4, 0x4000_0000);
+    f
+}
+
+fn numpunct_char_id(m: &mut Machine) -> GuestPtr {
+    let id = m.alloc_static(4);
+    m.mem_mut().write_u32(id, 0);
+    let f = numpunct_char_facet(m);
+    install_facet(m, id, f);
+    id
+}
+
 fn numpunct_wchar_id(m: &mut Machine) -> GuestPtr {
     let id = m.alloc_static(4);
     m.mem_mut().write_u32(id, 0);
@@ -963,6 +1009,16 @@ fn use_facet_ctype_wchar(m: &mut Machine) {
     let (_loc,): (GuestPtr,) = m.args();
     let r = ctype_wchar_facet(m);
     m.ret_u32(r);
+}
+
+fn use_facet_numpunct_char(m: &mut Machine) {
+    let (_loc,): (GuestPtr,) = m.args();
+    let id = crate::dyld::resolve_symbol(m, "__ZNSt8numpunctIcE2idE").expect("numpunct<char>::id");
+    let idx = facet_index(m, id);
+    let imp = locale_impl(m);
+    let facets = m.mem().read_u32(imp + 4);
+    let f = m.mem().read_u32(facets + idx * 4);
+    m.ret_u32(f);
 }
 
 fn locale_ctor(m: &mut Machine) {
@@ -1010,6 +1066,12 @@ fn ios_imbue(m: &mut Machine) {
 fn locale_dtor(m: &mut Machine) {
     let (this,): (GuestPtr,) = m.args();
     m.ret_u32(this);
+}
+
+fn locale_eq(m: &mut Machine) {
+    let (this, other): (GuestPtr, GuestPtr) = m.args();
+    let eq = m.mem().read_u32(this) == m.mem().read_u32(other);
+    m.ret_bool(eq);
 }
 
 const IOS_BASE_SIZE: u32 = 112;
@@ -1486,6 +1548,10 @@ fn stringbuf_symbol(m: &mut Machine) -> GuestPtr {
     streambuf_vtable(m) - 8
 }
 
+fn filebuf_symbol(m: &mut Machine) -> GuestPtr {
+    streambuf_vtable(m) - 8
+}
+
 fn basic_ios_symbol(m: &mut Machine) -> GuestPtr {
     vtable(m, "basic_ios", 0, 0) - 8
 }
@@ -1699,6 +1765,69 @@ fn os_flush(m: &mut Machine) {
         if buf != 0 && vcall(m, buf, SLOT_SYNC, &[]) as i32 == -1 {
             add_state(m, ios, BADBIT);
         }
+    }
+    m.ret_u32(os);
+}
+
+fn os_sentry_ctor(m: &mut Machine) {
+    let (this, os): (GuestPtr, GuestPtr) = m.args();
+    let ios = ios_of(m, os);
+    let ok = state(m, ios) & (BADBIT | FAILBIT | EOFBIT) == 0;
+    m.mem_mut().write_u8(this, ok as u8);
+    m.mem_mut().write_u32(this + 4, os);
+    m.ret_u32(this);
+}
+
+fn os_sentry_dtor(m: &mut Machine) {
+    let (this,): (GuestPtr,) = m.args();
+    let os = m.mem().read_u32(this + 4);
+    if os != 0 {
+        let ios = ios_of(m, os);
+        if m.mem().read_u32(ios + IOS_FLAGS) & F_UNITBUF != 0 && state(m, ios) & (BADBIT | FAILBIT) == 0 {
+            if registered(m, ios) {
+                flush_backing(m, ios);
+            } else {
+                let buf = guest_buf(m, ios);
+                if buf != 0 && vcall(m, buf, SLOT_SYNC, &[]) as i32 == -1 {
+                    add_state(m, ios, BADBIT);
+                }
+            }
+        }
+    }
+    m.ret_u32(this);
+}
+
+fn os_insert_streambuf(m: &mut Machine) {
+    let (os, sb): (GuestPtr, GuestPtr) = m.args();
+    let ios = ios_of(m, os);
+    if sb == 0 {
+        add_state(m, ios, BADBIT);
+        m.ret_u32(os);
+        return;
+    }
+    if state(m, ios) & (BADBIT | FAILBIT) != 0 {
+        m.ret_u32(os);
+        return;
+    }
+    let src_ios = m.fw.cxx.streams.buf_to_ios.get(&sb).copied();
+    let mut copied = Vec::new();
+    if let Some(src) = src_ios {
+        while let Some(c) = read_byte(m, src) {
+            copied.push(c);
+        }
+    } else {
+        loop {
+            let c = sb_bump(m, sb);
+            if c == EOF {
+                break;
+            }
+            copied.push(c as u8);
+        }
+    }
+    if copied.is_empty() {
+        add_state(m, ios, FAILBIT);
+    } else {
+        write_out(m, ios, &copied);
     }
     m.ret_u32(os);
 }
@@ -2382,6 +2511,46 @@ fn is_seekg_pos(m: &mut Machine) {
     let is = m.cpu.reg(0);
     let off = (m.cpu.reg(1) as u64 | ((m.cpu.reg(2) as u64) << 32)) as i64;
     seekg_common(m, is, SeekFrom::Start(off.max(0) as u64));
+}
+
+fn os_seekp_dir(m: &mut Machine) {
+    let os = m.cpu.reg(0);
+    let off = (m.cpu.reg(1) as u64 | ((m.cpu.reg(2) as u64) << 32)) as i64;
+    let dir = m.cpu.reg(3);
+    let ios = ios_of(m, os);
+    if state(m, ios) & (BADBIT | FAILBIT) == 0 {
+        let ok = if !registered(m, ios) {
+            let buf = guest_buf(m, ios);
+            buf != 0 && sb_seek(m, buf, off, dir, MODE_OUT) >= 0
+        } else {
+            let to = match dir {
+                0 => SeekFrom::Start(off.max(0) as u64),
+                1 => SeekFrom::Current(off),
+                _ => SeekFrom::End(off),
+            };
+            match m.fw.cxx.streams.by_ios.get_mut(&ios).map(|s| &mut s.backing) {
+                Some(Backing::File { file: Some(f) }) => f.seek(to).is_ok(),
+                Some(Backing::Text { data, write, .. }) => {
+                    let target = match to {
+                        SeekFrom::Start(o) => o as i64,
+                        SeekFrom::Current(o) => *write as i64 + o,
+                        SeekFrom::End(o) => data.len() as i64 + o,
+                    };
+                    if target < 0 || target as usize > data.len() {
+                        false
+                    } else {
+                        *write = target as usize;
+                        true
+                    }
+                }
+                _ => false,
+            }
+        };
+        if !ok {
+            add_state(m, ios, FAILBIT);
+        }
+    }
+    m.ret_u32(os);
 }
 
 fn os_tellp(m: &mut Machine) {
@@ -3129,6 +3298,9 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("__ZNSt8ios_base4InitD1Ev", ios_init_dtor),
     ("__ZNSo3putEc", os_put),
     ("__ZNSo5flushEv", os_flush),
+    ("__ZNSo6sentryC1ERSo", os_sentry_ctor),
+    ("__ZNSo6sentryD2Ev", os_sentry_dtor),
+    ("__ZNSolsEPSt15basic_streambufIcSt11char_traitsIcEE", os_insert_streambuf),
     ("__ZNSo5writeEPKci", os_write),
     ("__ZNSo9_M_insertIbEERSoT_", os_insert_bool),
     ("__ZNSolsEb", os_insert_bool),
@@ -3211,6 +3383,7 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("__ZNSi5seekgESt4fposI11__mbstate_tE", is_seekg_pos),
     ("__ZNSi5tellgEv", is_tellg),
     ("__ZNSo5tellpEv", os_tellp),
+    ("__ZNSo5seekpExSt12_Ios_Seekdir", os_seekp_dir),
     ("__ZNSo9_M_insertIPKvEERSoT_", os_insert_pointer),
     ("__ZNSt14basic_ofstreamIcSt11char_traitsIcEE5closeEv", ofstream_close),
     (
@@ -3233,6 +3406,7 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("__ZNSt19basic_istringstreamIcSt11char_traitsIcESaIcEED1Ev", fstream_dtor),
     ("__ZNSt19basic_istringstreamIcSt11char_traitsIcESaIcEED2Ev", fstream_dtor),
     ("__ZNKSt12__basic_fileIcE7is_openEv", basic_file_is_open),
+    ("__ZNSt12__basic_fileIcED1Ev", basic_file_dtor),
     ("__ZNKSt15basic_stringbufIcSt11char_traitsIcESaIcEE3strEv", stringbuf_str),
     ("__ZNSt15basic_stringbufIcSt11char_traitsIcESaIcEE3strERKSs", stringbuf_set_str),
     ("__ZNKSt18basic_stringstreamIcSt11char_traitsIcESaIcEE3strEv", sstream_str),
@@ -3349,9 +3523,11 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("__ZNKSt6locale2id5_M_idEv", locale_id_m_id),
     ("__ZSt9use_facetISt5ctypeIcEERKT_RKSt6locale", use_facet_ctype_char),
     ("__ZSt9use_facetISt5ctypeIwEERKT_RKSt6locale", use_facet_ctype_wchar),
+    ("__ZSt9use_facetISt8numpunctIcEERKT_RKSt6locale", use_facet_numpunct_char),
     ("__ZNSt6localeC2Ev", locale_ctor),
     ("__ZNSt6localeD1Ev", locale_dtor),
     ("__ZNSt6localeD2Ev", locale_dtor),
+    ("__ZNKSt6localeeqERKS_", locale_eq),
     ("__ZNSt8ios_baseC2Ev", ios_base_ctor),
     ("__ZNSt9basic_iosIcSt11char_traitsIcEE4initEPSt15basic_streambufIcS1_E", basic_ios_init),
 ];
@@ -3371,6 +3547,13 @@ pub const DATA: &[(&str, crate::frameworks::DataFn)] =
     ("__ZTVSt9basic_iosIcSt11char_traitsIcEE", basic_ios_symbol),
     ("__ZTISd", ti_iostream),
     ("__ZNSt8numpunctIwE2idE", numpunct_wchar_id),
+    ("__ZNSt8numpunctIcE2idE", numpunct_char_id),
+    ("__ZTVSt13basic_filebufIcSt11char_traitsIcEE", filebuf_symbol),
+    ("__ZTVSt14basic_ifstreamIcSt11char_traitsIcEE", ifstream_ztv),
+    ("__ZTVSt14basic_ofstreamIcSt11char_traitsIcEE", ofstream_ztv),
+    ("__ZTTSi", istream_vtt),
+    ("__ZTVSi", istream_ztv),
+    ("__ZTVSo", ostream_ztv),
     ("__ZTISi", ti_istream),
     ("__ZTISt15basic_streambufIcSt11char_traitsIcEE", ti_streambuf)];
 
@@ -3742,6 +3925,10 @@ type GroupPart = (&'static str, i32, i32, bool);
 const GROUPS: &[(&str, &[GroupPart])] = &[
     ("ostringstream.ztv", &[("ostringstream", OSSTREAM.ios as i32, 0, false), ("ostringstream.ios", -(OSSTREAM.ios as i32), -(OSSTREAM.ios as i32), true)]),
     ("istringstream.ztv", &[("istringstream", ISSTREAM.ios as i32, 0, false), ("istringstream.ios", -(ISSTREAM.ios as i32), -(ISSTREAM.ios as i32), true)]),
+    ("ifstream.ztv", &[("ifstream", IFSTREAM.ios as i32, 0, false), ("ifstream.ios", -(IFSTREAM.ios as i32), -(IFSTREAM.ios as i32), true)]),
+    ("ofstream.ztv", &[("ofstream", OFSTREAM.ios as i32, 0, false), ("ofstream.ios", -(OFSTREAM.ios as i32), -(OFSTREAM.ios as i32), true)]),
+    ("istream.ztv", &[("istream.complete", 8, 0, false), ("istream.complete.ios", -8, -8, true)]),
+    ("ostream.ztv", &[("ostream.complete", 4, 0, false), ("ostream.complete.ios", -4, -4, true)]),
     (
         "stringstream.ztv",
         &[
@@ -3804,6 +3991,31 @@ fn osstream_ztv(m: &mut Machine) -> GuestPtr {
 
 fn sstream_ztv(m: &mut Machine) -> GuestPtr {
     vtable_group(m, "stringstream.ztv")
+}
+
+fn ifstream_ztv(m: &mut Machine) -> GuestPtr {
+    vtable_group(m, "ifstream.ztv")
+}
+
+fn ofstream_ztv(m: &mut Machine) -> GuestPtr {
+    vtable_group(m, "ofstream.ztv")
+}
+
+fn istream_ztv(m: &mut Machine) -> GuestPtr {
+    vtable_group(m, "istream.ztv")
+}
+
+fn ostream_ztv(m: &mut Machine) -> GuestPtr {
+    vtable_group(m, "ostream.ztv")
+}
+
+fn istream_vtt(m: &mut Machine) -> GuestPtr {
+    let vt = vtable(m, "istream.complete", 8, 0);
+    let ios_vt = vtable(m, "istream.complete.ios", -8, -8);
+    let p = m.alloc_static(8);
+    m.mem_mut().write_u32(p, vt);
+    m.mem_mut().write_u32(p + 4, ios_vt);
+    p
 }
 
 
@@ -3924,5 +4136,211 @@ mod iostream_tests {
         b.call_u32("__ZNSbIwSt11char_traitsIwESaIwEEC1EPKwRKS1_", &[w, text, 0]);
         let p = b.call_u32("__ZNKSbIwSt11char_traitsIwESaIwEE5c_strEv", &[w]);
         assert_eq!(b.read(p, 12), vec![b'h', 0, 0, 0, b'i', 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn asphalt8_and_rdclient_symbols_resolve_and_behave() {
+        let mut b = Bench::new();
+
+        // Asphalt 8: setrlimit returns 0
+        assert_eq!(b.call_u32("_setrlimit", &[0, 0]), 0);
+
+        // Asphalt 8: NSCurrentLocaleDidChangeNotification is a real CFStringRef cell
+        let notif_cell = crate::dyld::resolve_symbol(&mut b.m, "_NSCurrentLocaleDidChangeNotification").unwrap();
+        let notif = b.read_u32(notif_cell);
+        assert_eq!(b.to_string(notif).as_deref(), Some("NSCurrentLocaleDidChangeNotification"));
+
+        // Asphalt 8 exact trace: locale() -> classic() -> operator== -> numpunct<char>::id._M_id() -> facet lookup
+        let l1 = b.alloc(4);
+        let l2 = b.alloc(4);
+        let c_name = b.cstr("C");
+        b.call_u32("__ZNSt6localeC1Ev", &[l1]);
+        let classic = b.call_u32("__ZNSt6locale7classicEv", &[]);
+        assert_eq!(b.call_u32("__ZNKSt6localeeqERKS_", &[l1, classic]) & 0xff, 1);
+        b.call_u32("__ZNSt6localeC1EPKc", &[l2, c_name]);
+        assert_eq!(b.call_u32("__ZNKSt6localeeqERKS_", &[l1, l2]) & 0xff, 1);
+        let np_id = crate::dyld::resolve_symbol(&mut b.m, "__ZNSt8numpunctIcE2idE").unwrap();
+        let idx = b.call_u32("__ZNKSt6locale2id5_M_idEv", &[np_id]);
+        let imp = b.read_u32(classic);
+        let facets = b.read_u32(imp + 4);
+        let facets_len = b.read_u32(imp + 8);
+        assert!(idx < facets_len);
+        let facet = b.read_u32(facets + idx * 4);
+        assert_ne!(facet, 0);
+        assert_eq!(b.call_u32("__ZSt9use_facetISt8numpunctIcEERKT_RKSt6locale", &[classic]), facet);
+        let vt = b.read_u32(facet);
+        let dec_fn = b.read_u32(vt + 8);
+        let sep_fn = b.read_u32(vt + 12);
+        assert_eq!(b.m.call_guest(dec_fn, &[facet]).0 & 0xff, b'.' as u32);
+        assert_eq!(b.m.call_guest(sep_fn, &[facet]).0 & 0xff, b',' as u32);
+
+        // Asphalt 8: numpunct<char>::id and vtables/VTT are real data symbols (never SVC stubs)
+        for sym in [
+            "__ZNSt8numpunctIcE2idE",
+            "__ZTVSt13basic_filebufIcSt11char_traitsIcEE",
+            "__ZTVSt14basic_ifstreamIcSt11char_traitsIcEE",
+            "__ZTVSt14basic_ofstreamIcSt11char_traitsIcEE",
+            "__ZTTSi",
+            "__ZTVSi",
+            "__ZTVSo",
+        ] {
+            let p = crate::dyld::resolve_symbol(&mut b.m, sym).unwrap_or_else(|e| panic!("missing {sym}: {e}"));
+            assert!(p != 0 && (p & 0xff00_0000) != 0xef00_0000, "{sym} resolved to stub {p:#x}");
+        }
+
+        // Asphalt 8: ostream sentry, seekp, operator<<(streambuf*), __basic_file::~__basic_file
+        let os = b.alloc(OSSTREAM.ios + IOS_SIZE);
+        b.call_u32("__ZNSt19basic_ostringstreamIcSt11char_traitsIcESaIcEEC1ESt13_Ios_Openmode", &[os, MODE_OUT]);
+        let sentry = b.alloc(8);
+        assert_eq!(b.call_u32("__ZNSo6sentryC1ERSo", &[sentry, os]), sentry);
+        assert_eq!(b.read(sentry, 1), vec![1]);
+        assert_eq!(b.call_u32("__ZNSo6sentryD2Ev", &[sentry]), sentry);
+        let text = b.cstr("hello");
+        b.call_u32("__ZNSo5writeEPKci", &[os, text, 5]);
+        assert_eq!(b.call_u32("__ZNSo5seekpExSt12_Ios_Seekdir", &[os, 2, 0, 0]), os);
+        let x = b.cstr("X");
+        b.call_u32("__ZNSo5writeEPKci", &[os, x, 1]);
+        let out_str = b.alloc(4);
+        b.call_u32("__ZNKSt19basic_ostringstreamIcSt11char_traitsIcESaIcEE3strEv", &[out_str, os]);
+        assert_eq!(cxxstr::contents(&b.m, out_str), b"heXlo".to_vec());
+
+        let is = b.alloc(ISSTREAM.ios + IOS_SIZE);
+        let src = b.alloc(4);
+        cxxstr::construct(&mut b.m, src, b"world");
+        b.call_u32("__ZNSt19basic_istringstreamIcSt11char_traitsIcESaIcEEC1ERKSsSt13_Ios_Openmode", &[is, src, MODE_IN]);
+        let os2 = b.alloc(OSSTREAM.ios + IOS_SIZE);
+        b.call_u32("__ZNSt19basic_ostringstreamIcSt11char_traitsIcESaIcEEC1ESt13_Ios_Openmode", &[os2, MODE_OUT]);
+        assert_eq!(b.call_u32("__ZNSolsEPSt15basic_streambufIcSt11char_traitsIcEE", &[os2, is + ISSTREAM.buf]), os2);
+        let out2 = b.alloc(4);
+        b.call_u32("__ZNKSt19basic_ostringstreamIcSt11char_traitsIcESaIcEE3strEv", &[out2, os2]);
+        assert_eq!(cxxstr::contents(&b.m, out2), b"world".to_vec());
+        let bf = b.alloc(FILEBUF_SIZE + 16);
+        assert_eq!(b.call_u32("__ZNSt12__basic_fileIcED1Ev", &[bf + FILEBUF_FILE]), bf + FILEBUF_FILE);
+
+        // RD Client: pthread_main_np returns 1 on main thread
+        assert_eq!(b.call_u32("_pthread_main_np", &[]), 1);
+
+        // RD Client: CFTimeZoneResetSystem & CFTimeZoneGetName
+        b.call_u32("_CFTimeZoneResetSystem", &[]);
+        let tz = b.call_u32("_CFTimeZoneCopySystem", &[]);
+        let tz_name = b.call_u32("_CFTimeZoneGetName", &[tz]);
+        assert!(b.to_string(tz_name).is_some_and(|s| !s.is_empty()));
+
+        // RD Client: CFPreferencesGetAppBooleanValue returns false and *exists = 0 when missing
+        let key = b.string("MissingBoolKey");
+        let app_cell = crate::dyld::resolve_symbol(&mut b.m, "_kCFPreferencesCurrentApplication").unwrap();
+        let app = b.read_u32(app_cell);
+        let exists = b.alloc(4);
+        b.write(exists, &[1]);
+        assert_eq!(b.call_u32("_CFPreferencesGetAppBooleanValue", &[key, app, exists]) & 0xff, 0);
+        assert_eq!(b.read(exists, 1), vec![0]);
+
+        // Round 2 Asphalt 8: inline/unregistered __basic_file::is_open returns false safely (no crash)
+        let inline_bf = b.alloc(FILEBUF_SIZE + 16);
+        assert_eq!(b.call_u32("__ZNKSt12__basic_fileIcE7is_openEv", &[inline_bf + FILEBUF_FILE]) & 0xff, 0);
+        assert_eq!(b.call_u32("__ZNKSt12__basic_fileIcE7is_openEv", &[0]) & 0xff, 0);
+        assert_eq!(b.call_u32("__ZNSt13basic_filebufIcSt11char_traitsIcEE5closeEv", &[inline_bf]), 0);
+
+        // Round 2 RD Client: _CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier
+        let en_us = b.string("en_US");
+        let fr_fr = b.string("fr-FR");
+        let ar_dz = b.string("ar_DZ");
+        let unknown = b.string("xx_ZZ");
+        assert_eq!(b.call_u32("_CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", &[en_us]), 0x0409);
+        assert_eq!(b.call_u32("_CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", &[fr_fr]), 0x040c);
+        assert_eq!(b.call_u32("_CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", &[ar_dz]), 0x1401);
+        assert_eq!(b.call_u32("_CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", &[unknown]), 0x0409);
+        assert_eq!(b.call_u32("_CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", &[0]), 0x0409);
+
+        // Round 2 RD Client: -[NSAttributedString initWithString:attributes:] survives uninitialized NSString
+        let raw_str = b.class_msg("NSString", "alloc", &[]);
+        let attr = b.class_msg("NSAttributedString", "alloc", &[]);
+        let attr = b.msg(attr, "initWithString:attributes:", &[raw_str, 0]);
+        assert_ne!(attr, 0);
+        assert_eq!(b.msg(attr, "length", &[]), 0);
+
+        // RD Client: data constants resolve to real CFStringRef cells
+        for (sym, expected) in [
+            ("_kCFLocaleIdentifier", "kCFLocaleIdentifierKey"),
+            ("_kCFErrorDomainPOSIX", "NSPOSIXErrorDomain"),
+            ("_kCFErrorLocalizedDescriptionKey", "NSLocalizedDescription"),
+            ("_kCFProxyTypeFTP", "kCFProxyTypeFTP"),
+            ("_kCATransactionAnimationDuration", "animationDuration"),
+        ] {
+            let cell = crate::dyld::resolve_symbol(&mut b.m, sym).unwrap_or_else(|e| panic!("missing {sym}: {e}"));
+            let s = b.read_u32(cell);
+            assert_eq!(b.to_string(s).as_deref(), Some(expected), "{sym}");
+        }
+
+        // Round 3 Asphalt 8: _gmtime_r and _setlocale cache static C strings instead of leaking
+        let tp = b.alloc(4);
+        let tm = b.alloc(44);
+        b.write(tp, &1_700_000_000u32.to_le_bytes());
+        assert_eq!(b.call_u32("_gmtime_r", &[tp, tm]), tm);
+        let zone1 = b.read_u32(tm + 40);
+        let bump_after_first = b.m.data_bump;
+        assert_eq!(b.read_cstr(zone1), "UTC");
+        for _ in 0..8 {
+            assert_eq!(b.call_u32("_gmtime_r", &[tp, tm]), tm);
+            assert_eq!(b.read_u32(tm + 40), zone1);
+        }
+        assert_eq!(b.m.data_bump, bump_after_first);
+        let c_loc = b.cstr("C");
+        let loc1 = b.call_u32("_setlocale", &[0, c_loc]);
+        assert_eq!(b.read_cstr(loc1), "C");
+        assert_eq!(b.call_u32("_setlocale", &[0, c_loc]), loc1);
+
+        // Round 3 RD Client: UITextView and UITextField support setAttributedText: / attributedText
+        for cls in ["UITextView", "UITextField"] {
+            let v = b.class_msg(cls, "alloc", &[]);
+            let v = b.msg(v, "initWithFrame:", &[0, 0, 120f32.to_bits(), 40f32.to_bits()]);
+            let plain = b.string("Welcome");
+            let attr = b.class_msg("NSAttributedString", "alloc", &[]);
+            let attr = b.msg(attr, "initWithString:", &[plain]);
+            b.msg(v, "setAttributedText:", &[attr]);
+            let got_text = b.msg(v, "text", &[]);
+            assert_eq!(b.to_string(got_text).as_deref(), Some("Welcome"), "{cls}");
+            let got_attr = b.msg(v, "attributedText", &[]);
+            assert_ne!(got_attr, 0, "{cls}");
+            let got_attr_str = b.msg(got_attr, "string", &[]);
+            assert_eq!(b.to_string(got_attr_str).as_deref(), Some("Welcome"), "{cls}");
+            let updated = b.string("Updated");
+            b.msg(v, "setText:", &[updated]);
+            let synth = b.msg(v, "attributedText", &[]);
+            let synth_str = b.msg(synth, "string", &[]);
+            assert_eq!(b.to_string(synth_str).as_deref(), Some("Updated"), "{cls}");
+            b.msg(v, "setAttributedText:", &[0]);
+            let cleared = b.msg(v, "text", &[]);
+            assert_eq!(b.to_string(cleared).as_deref(), Some(""), "{cls}");
+            if cls == "UITextView" {
+                assert_eq!(b.msg(v, "dataDetectorTypes", &[]), 0);
+                b.msg(v, "setDataDetectorTypes:", &[0xffff_ffff]);
+                assert_eq!(b.msg(v, "dataDetectorTypes", &[]), 0xffff_ffff);
+            }
+        }
+        // Round 4 RD Client: NSString unsignedIntValue and version splitting
+        let ver = b.string("8.1.7");
+        let dot = b.string(".");
+        let parts = b.msg(ver, "componentsSeparatedByString:", &[dot]);
+        assert_eq!(b.msg(parts, "count", &[]), 3);
+        let p0 = b.msg(parts, "objectAtIndex:", &[0]);
+        let p1 = b.msg(parts, "objectAtIndex:", &[1]);
+        let p2 = b.msg(parts, "objectAtIndex:", &[2]);
+        assert_eq!(b.msg(p0, "unsignedIntValue", &[]), 8);
+        assert_eq!(b.msg(p1, "unsignedIntegerValue", &[]), 1);
+        assert_eq!(b.msg(p2, "unsignedLongValue", &[]), 7);
+        let big = b.string("99999999999");
+        assert_eq!(b.msg(big, "unsignedIntValue", &[]), u32::MAX);
+        // Round 4 lifetime safety: objectForKey: retains+autoreleases across mutation
+        crate::objc::push_pool(&mut b.m);
+        let dict = b.class_msg("NSMutableDictionary", "dictionary", &[]);
+        let k = b.string("k");
+        let val = crate::foundation::string::new_string(&mut b.m, "ephemeral");
+        b.msg(dict, "setObject:forKey:", &[val, k]);
+        crate::objc::release(&mut b.m, val);
+        let got = b.msg(dict, "objectForKey:", &[k]);
+        b.msg(dict, "removeObjectForKey:", &[k]);
+        assert_eq!(b.msg(got, "length", &[]), 9);
+        crate::objc::pop_pool(&mut b.m);
     }
 }

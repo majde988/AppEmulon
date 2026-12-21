@@ -31,6 +31,81 @@ pub struct GlLayer {
     srgb: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectFit {
+    pub src: Rect,
+    pub scale: f32,
+    pub off_x: f32,
+    pub off_y: f32,
+}
+
+impl DirectFit {
+    pub fn to_display(self, x: f32, y: f32) -> (f32, f32) {
+        ((x - self.src.x) * self.scale + self.off_x, (y - self.src.y) * self.scale + self.off_y)
+    }
+
+    pub fn to_screen(self, wx: f32, wy: f32) -> (f32, f32) {
+        ((wx - self.off_x) / self.scale + self.src.x, (wy - self.off_y) / self.scale + self.src.y)
+    }
+}
+
+pub fn compute_direct_fit(src: Rect, dst_w: f32, dst_h: f32) -> DirectFit {
+    let w = src.w.max(1.0);
+    let h = src.h.max(1.0);
+    let scale = (dst_w / w).min(dst_h / h);
+    let off_x = (dst_w - w * scale) * 0.5;
+    let off_y = (dst_h - h * scale) * 0.5;
+    DirectFit { src: Rect::new(src.x, src.y, w, h), scale, off_x, off_y }
+}
+
+fn is_direct_landscape_rect(rect: Rect, mx: &Affine, sb: Rect) -> bool {
+    sb.w < sb.h
+        && mx.a.abs() >= mx.b.abs()
+        && rect.w > sb.w + 1.0
+        && rect.w > rect.h * 1.1
+        && rect.h >= sb.w * 0.5
+        && rect.h <= sb.w + 2.0
+}
+
+fn find_direct_landscape_in_view(m: &mut Machine, v: Id, parent: &Affine, sb: Rect, is_root: bool, depth: usize) -> Option<Rect> {
+    if depth > 16 {
+        return None;
+    }
+    let mut s = snapshot(m, v)?;
+    super::quartz::apply_view(m, s.layer, &mut s.bounds, &mut s.center, &mut s.alpha, &mut s.transform);
+    let b = s.bounds;
+    let local = Affine::translate(-(b.x + b.w / 2.0), -(b.y + b.h / 2.0))
+        .concat(&s.transform)
+        .concat(&Affine::translate(s.center.0, s.center.1));
+    let mx = local.concat(parent);
+    if is_root || m.fw.uikit.compositor.gl_layers.contains_key(&s.layer) {
+        let world = mx.apply_rect(b);
+        if is_direct_landscape_rect(world, &mx, sb) {
+            return Some(world);
+        }
+    }
+    for sub in s.subviews {
+        if let Some(found) = find_direct_landscape_in_view(m, sub, &mx, sb, false, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn detect_direct_landscape(m: &mut Machine) -> Option<Rect> {
+    let sb = super::screen_bounds();
+    if sb.w >= sb.h {
+        return None;
+    }
+    let windows = m.fw.uikit.windows.clone();
+    for w in windows.into_iter().rev() {
+        if let Some(r) = find_direct_landscape_in_view(m, w, &Affine::IDENTITY, sb, true, 0) {
+            return Some(r);
+        }
+    }
+    None
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Compositor {
     #[serde(skip)]
@@ -80,6 +155,8 @@ pub struct Compositor {
     group_depth: usize,
     #[serde(skip)]
     drawn: Cell<Option<[f32; 4]>>,
+    #[serde(skip)]
+    pub direct_fit: Option<DirectFit>,
 }
 
 pub fn time_shift(m: &Machine) -> f64 {
@@ -384,6 +461,9 @@ fn compose(m: &mut Machine) {
         g.BindSampler(0, 0);
         g.PixelStorei(gl::UNPACK_ALIGNMENT, 1);
     }
+    let (dw, dh) = super::display_size(m);
+    let direct_fit = detect_direct_landscape(m).map(|src| compute_direct_fit(src, dw, dh));
+    m.fw.uikit.compositor.direct_fit = direct_fit;
     let windows = m.fw.uikit.windows.clone();
     for w in windows {
         draw_view(m, w, &Affine::IDENTITY, 1.0, None, (hw as f32, hh as f32));
@@ -764,7 +844,10 @@ fn draw_view(m: &mut Machine, v: Id, parent: &Affine, alpha: f32, clip: Option<[
         draw_border(m, &mx, b, g, a);
     }
     let masks = geom.as_ref().is_some_and(|g| g.masks);
-    let child_clip = if s.clips || masks { Some(intersect(clip, pixel_bbox(m, &mx, b, px))) } else { clip };
+    let skip_window_clip = m.fw.uikit.compositor.direct_fit.is_some_and(|fit| {
+        parent.is_identity() && b.w + 1.0 < fit.src.w && s.clips && !masks
+    });
+    let child_clip = if !skip_window_clip && (s.clips || masks) { Some(intersect(clip, pixel_bbox(m, &mx, b, px))) } else { clip };
     let mx = match geom.as_ref().and_then(|g| super::layer::sublayer_affine(b, g.anchor, &g.sublayer_transform)) {
         Some(st) => st.concat(&mx),
         None => mx,
@@ -1485,5 +1568,31 @@ mod tests {
         track(&c, &quad_at(-0.5, -0.5, 0.0, 0.0));
         track(&c, &quad_at(0.25, -0.75, 0.5, 0.1));
         assert_eq!(c.drawn.get(), Some([-0.5, -0.75, 0.5, 0.1]));
+    }
+
+    #[test]
+    fn direct_landscape_aspect_fit_round_trips_without_cropping() {
+        let sb = Rect::new(0.0, 0.0, 320.0, 480.0);
+        let land = Rect::new(0.0, 0.0, 480.0, 320.0);
+        assert!(is_direct_landscape_rect(land, &Affine::IDENTITY, sb));
+        assert!(!is_direct_landscape_rect(land, &Affine::rotate(std::f32::consts::FRAC_PI_2), sb));
+        assert!(!is_direct_landscape_rect(sb, &Affine::IDENTITY, sb));
+
+        let full = compute_direct_fit(land, 480.0, 320.0);
+        assert!((full.scale - 1.0).abs() < 1e-5);
+        assert_eq!(full.off_x, 0.0);
+        assert_eq!(full.off_y, 0.0);
+        assert_eq!(full.to_display(480.0, 320.0), (480.0, 320.0));
+
+        let port = compute_direct_fit(land, 320.0, 480.0);
+        assert!((port.scale - (2.0 / 3.0)).abs() < 1e-5);
+        assert!(port.off_x.abs() < 1e-5);
+        assert!((port.off_y - (480.0 - 320.0 * port.scale) * 0.5).abs() < 1e-4);
+        let (dx, dy) = port.to_display(480.0, 160.0);
+        assert!((dx - 320.0).abs() < 1e-4);
+        assert!((dy - 240.0).abs() < 1e-4);
+        let (sx, sy) = port.to_screen(dx, dy);
+        assert!((sx - 480.0).abs() < 1e-4);
+        assert!((sy - 160.0).abs() < 1e-4);
     }
 }

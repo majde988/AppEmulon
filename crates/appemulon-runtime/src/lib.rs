@@ -254,13 +254,17 @@ impl Machine {
     }
 
     pub fn alloc_static(&mut self, size: u32) -> GuestPtr {
+        let size = size.max(1);
         let p = (self.data_bump + 15) & !15;
-        let end = p + size.max(1);
-        if end > DATA_END {
-            panic!("runtime static data region exhausted");
+        if let Some(end) = p.checked_add(size).filter(|&end| end <= DATA_END) {
+            self.data_bump = end;
+            return p;
         }
-        self.data_bump = end;
-        p
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[warn] runtime static data region full; falling back to guest heap");
+        }
+        self.heap.alloc(size)
     }
 
     pub fn alloc_static_cstr(&mut self, s: &str) -> GuestPtr {

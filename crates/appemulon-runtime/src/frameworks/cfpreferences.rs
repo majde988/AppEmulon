@@ -17,13 +17,45 @@ fn app_name(m: &mut Machine, app: Id) -> String {
 fn check_user_host(m: &mut Machine, user: Id, host: Id, what: &str) {
     let u = to_rust(m, user);
     let h = to_rust(m, host);
-    if u != "kCFPreferencesCurrentUser" || (h != "kCFPreferencesAnyHost" && h != "kCFPreferencesCurrentHost") {
+    if (u != "kCFPreferencesCurrentUser" && u != "kCFPreferencesAnyUser")
+        || (h != "kCFPreferencesAnyHost" && h != "kCFPreferencesCurrentHost")
+    {
         m.crash(&format!("{what} for user {u} / host {h} is not implemented (only the current user)"));
     }
 }
 
+fn prefs_get_app_boolean_value(m: &mut Machine) {
+    let (key, app, exists): (Id, Id, GuestPtr) = m.args();
+    let name = app_name(m, app);
+    let store = crate::foundation::defaults::named_domain(m, &name);
+    let v = crate::foundation::dictionary::get(m, store, key);
+    let found = if v == NIL {
+        None
+    } else {
+        m.objc.host::<crate::foundation::number::NumberData>(v).map(|n| n.as_f64() != 0.0)
+    };
+    if exists != 0 {
+        m.mem_mut().write_u8(exists, u8::from(found.is_some()));
+    }
+    m.ret_bool(found.unwrap_or(false));
+}
+
 fn prefs_copy_app_value(m: &mut Machine) {
     let (key, app): (Id, Id) = m.args();
+    let name = app_name(m, app);
+    let store = crate::foundation::defaults::named_domain(m, &name);
+    let v = crate::foundation::dictionary::get(m, store, key);
+    let r = objc::retain(m, v);
+    m.ret_u32(r);
+}
+
+fn prefs_copy_value(m: &mut Machine) {
+    let (key, app, user, host): (Id, Id, Id, Id) = m.args();
+    check_user_host(m, user, host, "CFPreferencesCopyValue");
+    if key == NIL || app == NIL {
+        m.ret_u32(NIL);
+        return;
+    }
     let name = app_name(m, app);
     let store = crate::foundation::defaults::named_domain(m, &name);
     let v = crate::foundation::dictionary::get(m, store, key);
@@ -127,6 +159,8 @@ fn s_prefs_current_app(m: &mut Machine) -> GuestPtr {
 
 pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("_CFPreferencesCopyAppValue", prefs_copy_app_value),
+    ("_CFPreferencesCopyValue", prefs_copy_value),
+    ("_CFPreferencesGetAppBooleanValue", prefs_get_app_boolean_value),
     ("_CFPreferencesCopyKeyList", prefs_copy_key_list),
     ("_CFPreferencesSetValue", prefs_set_value),
     ("_CFPreferencesSynchronize", prefs_synchronize),

@@ -394,6 +394,7 @@ fn object_for_key(m: &mut Machine) {
         Some(i) => m.objc.host::<DictData>(this).map(|d| d.values[i]).unwrap_or(0),
         None => 0,
     };
+    let r = if r != NIL { let retained = objc::retain(m, r); objc::autorelease(m, retained) } else { NIL };
     m.ret_u32(r);
 }
 
@@ -485,6 +486,12 @@ fn value_for_key(m: &mut Machine) {
         return;
     }
     let r = get(m, this, key);
+    let r = if r != NIL {
+        let retained = objc::retain(m, r);
+        objc::autorelease(m, retained)
+    } else {
+        NIL
+    };
     m.ret_u32(r);
 }
 

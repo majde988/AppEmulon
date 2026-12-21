@@ -1547,6 +1547,7 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("_getpriority", getpriority),
     ("_setpriority", setpriority),
     ("_getrusage", getrusage),
+    ("_setrlimit", setrlimit),
     ("_isatty", isatty),
     ("_tcgetattr", not_a_tty),
     ("_tcsetattr", not_a_tty),
@@ -2169,6 +2170,11 @@ fn setpriority(m: &mut Machine) {
         return;
     }
     m.fw.libc.posix2.priority = prio.clamp(-20, 20);
+    m.ret_i32(0);
+}
+
+fn setrlimit(m: &mut Machine) {
+    let (_resource, _rlp): (i32, GuestPtr) = m.args();
     m.ret_i32(0);
 }
 

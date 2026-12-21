@@ -669,7 +669,16 @@ pub fn hit_test(m: &mut Machine, v: Id, p: Point, event: Id) -> Id {
     if hidden || alpha < 0.01 || !interaction {
         return NIL;
     }
-    if msg(m, v, "pointInside:withEvent:", &[p.x.to_bits(), p.y.to_bits(), event]) & 0xff == 0 {
+    let inside = msg(m, v, "pointInside:withEvent:", &[p.x.to_bits(), p.y.to_bits(), event]) & 0xff != 0;
+    let bypass_outside = !inside
+        && m.fw.uikit.compositor.direct_fit.is_some_and(|fit| {
+            let win_cls = objc::class_named(m, "UIWindow");
+            view_data(m, v).is_some_and(|d| {
+                d.bounds.w + 1.0 < fit.src.w
+                    && (!d.clips || (d.superview == NIL && m.objc.is_subclass(isa(m, v), win_cls)))
+            })
+        });
+    if !inside && !bypass_outside {
         return NIL;
     }
     let inner = from_sublayer_space(m, v, p);
@@ -685,7 +694,7 @@ pub fn hit_test(m: &mut Machine, v: Id, p: Point, event: Id) -> Id {
             return r;
         }
     }
-    v
+    if inside { v } else { NIL }
 }
 
 fn view_hit_test(m: &mut Machine) {

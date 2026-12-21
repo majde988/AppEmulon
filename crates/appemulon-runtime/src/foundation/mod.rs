@@ -584,6 +584,7 @@ string_symbols! {
     recovery_options => "NSLocalizedRecoveryOptions",
     url_ubiquitous_downloaded => "NSURLUbiquitousItemIsDownloadedKey",
     power_state_changed => "NSProcessInfoPowerStateDidChangeNotification",
+    current_locale_did_change => "NSCurrentLocaleDidChangeNotification",
 }
 
 fn constant_string_class_ref(m: &mut Machine) -> GuestPtr {
@@ -624,6 +625,7 @@ pub const DATA: &[(&str, DataFn)] = &[
     ("_NSLocaleDecimalSeparator", locale_decimal),
     ("_NSLocaleCurrencySymbol", locale_currency_symbol),
     ("_NSLocaleUsesMetricSystem", locale_metric),
+    ("_NSCurrentLocaleDidChangeNotification", current_locale_did_change),
     ("_NSLocalizedDescriptionKey", localized_description),
     ("_NSUnderlyingErrorKey", underlying_error),
     ("_NSURLErrorDomain", url_error_domain),

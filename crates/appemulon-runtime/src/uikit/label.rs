@@ -1,6 +1,6 @@
 use super::geometry::Rect;
 use appemulon_cpu::GuestPtr;
-use crate::foundation::string::to_rust;
+use crate::foundation::string::try_to_rust;
 use crate::objc;
 use crate::objc::msg_send;
 use crate::objc::ClassTemplate;
@@ -240,6 +240,19 @@ fn label_draw_rect(m: &mut Machine) {
     msg_send(m, this, s, &[r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()]);
 }
 
+fn label_string(m: &mut Machine, what: &str, text: Id) -> String {
+    if text == NIL {
+        return String::new();
+    }
+    match try_to_rust(m, text) {
+        Some(s) => s,
+        None => {
+            eprintln!("[warn] -[UILabel {what}]: NSString {text:#x} has no string contents; using empty string");
+            String::new()
+        }
+    }
+}
+
 fn label_draw_text_in_rect(m: &mut Machine) {
     let (this, _sel, r): (Id, Sel, Rect) = m.args();
     let ctx = m.fw.uikit.graphics_stack.last().copied().unwrap_or(NIL);
@@ -250,7 +263,7 @@ fn label_draw_text_in_rect(m: &mut Machine) {
     if ctx == NIL || text == NIL {
         return;
     }
-    let s = to_rust(m, text);
+    let s = label_string(m, "drawTextInRect:", text);
     let font = fitted_font(m, this, &s, font, r.w);
     if shadow != NIL {
         let sc = color_of(m, shadow);
@@ -270,7 +283,7 @@ fn label_size_that_fits(m: &mut Machine) {
         let d = label(m, this);
         (d.text, d.font)
     };
-    let s = if text == NIL { String::new() } else { to_rust(m, text) };
+    let s = label_string(m, "sizeThatFits:", text);
     let mut r = super::strings::text_size(m, &s, font);
     r.w = r.w.ceil();
     r.h = r.h.ceil();
@@ -283,7 +296,7 @@ fn label_text_rect(m: &mut Machine) {
         let d = label(m, this);
         (d.text, d.font)
     };
-    let s = if text == NIL { String::new() } else { to_rust(m, text) };
+    let s = label_string(m, "textRectForBounds:limitedToNumberOfLines:", text);
     let one = super::strings::text_size(m, "M", font).h.max(1.0);
     let max_h = if lines > 0 { (one * lines as f32).min(bounds.h) } else { bounds.h };
     let size = super::strings::measure_text_block(m, &s, font, bounds.w, max_h);

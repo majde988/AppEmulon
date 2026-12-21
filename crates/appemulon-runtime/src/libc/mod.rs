@@ -132,6 +132,10 @@ pub struct State {
     #[serde(default)]
     pub h_errno_cell: GuestPtr,
     #[serde(default)]
+    pub utc_str: GuestPtr,
+    #[serde(default)]
+    pub c_locale_str: GuestPtr,
+    #[serde(default)]
     pub umask: Option<u32>,
     #[serde(default)]
     pub getopt: getopt::State,
@@ -420,7 +424,14 @@ fn setlocale(m: &mut Machine) {
     let (_cat, locale): (i32, GuestPtr) = m.args();
     let name = if locale == 0 { "C".to_string() } else { m.mem().cstr(locale) };
     let ok = name.is_empty() || name == "C" || name == "POSIX";
-    let r = if ok { m.alloc_static_cstr("C") } else { 0 };
+    let r = if ok {
+        if m.fw.libc.c_locale_str == 0 {
+            m.fw.libc.c_locale_str = m.alloc_static_cstr("C");
+        }
+        m.fw.libc.c_locale_str
+    } else {
+        0
+    };
     m.ret_u32(r);
 }
 

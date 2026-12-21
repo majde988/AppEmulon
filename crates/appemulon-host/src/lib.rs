@@ -309,6 +309,19 @@ struct App {
 const SCREEN_MARGIN_W: u32 = 40;
 const SCREEN_MARGIN_H: u32 = 110;
 
+fn fit_game_rect(src_w: u32, src_h: u32, win_w: u32, win_h: u32, sidebar: u32) -> (i32, i32, i32, i32) {
+    let avail_w = win_w.saturating_sub(sidebar).max(1) as f64;
+    let avail_h = win_h.max(1) as f64;
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let scale = (avail_w / sw).min(avail_h / sh);
+    let dw = (sw * scale).round().clamp(1.0, avail_w) as i32;
+    let dh = (sh * scale).round().clamp(1.0, avail_h) as i32;
+    let dx = sidebar as i32 + (avail_w as i32 - dw) / 2;
+    let dy = (avail_h as i32 - dh) / 2;
+    (dx, dy, dw, dh)
+}
+
 impl App {
     fn scale(&self) -> f64 {
         let Some(m) = self.monitor else { return 1.0 };
@@ -327,6 +340,22 @@ impl App {
         PhysicalSize::new(w + SIDEBAR, h)
     }
 
+    fn client_size(&self) -> (u32, u32) {
+        if let Some(g) = &self.gfx {
+            let s = g.window.inner_size();
+            if s.width > 0 && s.height > 0 {
+                return (s.width, s.height);
+            }
+        }
+        let (w, h) = self.game_area();
+        (w + SIDEBAR, h)
+    }
+
+    fn game_rect(&self) -> (i32, i32, i32, i32) {
+        let (win_w, win_h) = self.client_size();
+        fit_game_rect(self.width, self.height, win_w, win_h, SIDEBAR)
+    }
+
     fn create(&mut self, el: &ActiveEventLoop) -> Result<Gfx, String> {
         self.monitor = el.primary_monitor().map(|m| m.size()).filter(|s| s.width > 0 && s.height > 0);
         let attrs = WindowAttributes::default()
@@ -337,10 +366,12 @@ impl App {
     }
 
     fn normalized_cursor(&self) -> (f32, f32) {
-        let (aw, ah) = self.game_area();
-        let (w, h) = (aw as f64, ah as f64);
-        let x = (self.cursor.x - SIDEBAR as f64).clamp(0.0, w - 1.0);
-        let y = self.cursor.y.clamp(0.0, h - 1.0);
+        let (dx, dy, dw, dh) = self.game_rect();
+        let (_win_w, win_h) = self.client_size();
+        let (w, h) = (dw.max(1) as f64, dh.max(1) as f64);
+        let top_y = win_h.saturating_sub(dy.max(0) as u32 + dh.max(0) as u32) as f64;
+        let x = (self.cursor.x - dx as f64).clamp(0.0, (w - 1.0).max(0.0));
+        let y = (self.cursor.y - top_y).clamp(0.0, (h - 1.0).max(0.0));
         ((x / w) as f32, (y / h) as f32)
     }
 
@@ -574,7 +605,15 @@ impl ApplicationHandler for App {
                 self.ui_scale = scale_factor as f32;
                 self.redraw = true;
             }
-            WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::Occluded(false) => self.redraw = true,
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    if let Some(g) = &self.gfx {
+                        g.resize(size);
+                    }
+                }
+                self.redraw = true;
+            }
+            WindowEvent::RedrawRequested | WindowEvent::Occluded(false) => self.redraw = true,
             WindowEvent::Focused(f) => {
                 self.focused = f;
                 if !f {
@@ -986,8 +1025,8 @@ impl Host {
         }
         let (tex, size, icons) = (self.chrome.game_tex, self.framebuffer_size(), self.icon_fbos(&self.chrome.icons));
         self.blit_window(game, tex, size, &icons);
-        let (aw, ah) = self.app.game_area();
-        self.app.controls.set_aspect(aw as f32 / ah as f32);
+        let (dx, _dy, dw, dh) = self.app.game_rect();
+        self.app.controls.set_aspect(dw.max(1) as f32 / dh.max(1) as f32);
         let now = self.start.elapsed().as_secs_f64();
         let mut items = self.app.controls.overlay(now);
         if let Some((text, until)) = self.notice.as_ref() {
@@ -997,12 +1036,12 @@ impl Host {
                 self.notice = None;
             }
         }
-        self.overlay.draw(&self.gl, &items, SIDEBAR as i32, (aw as i32, ah as i32), self.app.ui_scale);
+        self.overlay.draw(&self.gl, &items, dx, (dw, dh), self.app.ui_scale);
         let mut points = self.touch_points.clone();
         if self.app.pressed && !self.app.controls.is_mapping() {
             points.push(self.app.normalized_cursor());
         }
-        overlay::dots(&self.gl, &points, SIDEBAR as i32, (aw as i32, ah as i32));
+        overlay::dots(&self.gl, &points, dx, (dw, dh));
     }
 
     fn poll_pads(&mut self) {
@@ -1083,8 +1122,9 @@ impl Host {
         if w <= 0 || h <= 0 {
             return;
         }
-        let (aw, ah) = self.app.game_area();
-        let (aw, ah) = (aw as i32, ah as i32);
+        let (win_w, win_h) = self.app.client_size();
+        let (win_w, win_h) = (win_w as i32, win_h as i32);
+        let (dx, dy, dw, dh) = self.app.game_rect();
         let s = SIDEBAR as i32;
         let icon = ICON as i32;
         let g = &self.gl;
@@ -1099,23 +1139,29 @@ impl Host {
             g.GetFloatv(gl::COLOR_CLEAR_VALUE, clear.as_mut_ptr());
             let mut mask = [0u8; 4];
             g.GetBooleanv(gl::COLOR_WRITEMASK, mask.as_mut_ptr());
-            g.Disable(gl::SCISSOR_TEST);
             g.ColorMask(1, 1, 1, 1);
             g.BindFramebuffer(gl::READ_FRAMEBUFFER, game);
             g.BindFramebuffer(gl::DRAW_FRAMEBUFFER, 0);
+            if (dx, dy, dw, dh) != (s, 0, (win_w - s).max(1), win_h.max(1)) {
+                g.Enable(gl::SCISSOR_TEST);
+                g.Scissor(s, 0, (win_w - s).max(0), win_h.max(0));
+                g.ClearColor(0.0, 0.0, 0.0, 1.0);
+                g.Clear(gl::COLOR_BUFFER_BIT);
+            }
+            g.Disable(gl::SCISSOR_TEST);
             if game_tex != 0 && self.chrome.filter.is_some() {
-                self.filter_game(game_tex, (w, h), (s, 0, aw, ah));
+                self.filter_game(game_tex, (w, h), (dx, dy, dw, dh));
             } else {
-                let filter = if (aw, ah) == (w, h) { gl::NEAREST } else { gl::LINEAR };
-                g.BlitFramebuffer(0, 0, w, h, s, 0, s + aw, ah, gl::COLOR_BUFFER_BIT, filter);
+                let filter = if (dw, dh) == (w, h) { gl::NEAREST } else { gl::LINEAR };
+                g.BlitFramebuffer(0, 0, w, h, dx, dy, dx + dw, dy + dh, gl::COLOR_BUFFER_BIT, filter);
             }
             g.Enable(gl::SCISSOR_TEST);
-            g.Scissor(0, 0, s, ah);
+            g.Scissor(0, 0, s, win_h);
             g.ClearColor(SIDEBAR_BG[0] as f32 / 255.0, SIDEBAR_BG[1] as f32 / 255.0, SIDEBAR_BG[2] as f32 / 255.0, 1.0);
             g.Clear(gl::COLOR_BUFFER_BIT);
             g.Disable(gl::SCISSOR_TEST);
             for (i, fbo) in icons.iter().enumerate() {
-                let (x0, y0) = ((s - icon) / 2, ah - icon_top(i as u32) as i32 - icon);
+                let (x0, y0) = ((s - icon) / 2, win_h - icon_top(i as u32) as i32 - icon);
                 g.BindFramebuffer(gl::READ_FRAMEBUFFER, *fbo);
                 g.BlitFramebuffer(0, 0, icon, icon, x0, y0, x0 + icon, y0 + icon, gl::COLOR_BUFFER_BIT, gl::NEAREST);
             }
@@ -1280,5 +1326,12 @@ mod tests {
         assert_eq!(sidebar_icon(28.0, (ICON_TOP + 2) as f64), Some(0));
         assert_eq!(sidebar_icon(28.0, (icon_top(1) + 2) as f64), Some(1));
         assert_eq!(sidebar_icon(2.0, (ICON_TOP + 2) as f64), None);
+    }
+
+    #[test]
+    fn fit_game_rect_centers_aspect_fit() {
+        assert_eq!(fit_game_rect(960, 640, 1016, 640, 56), (56, 0, 960, 640));
+        assert_eq!(fit_game_rect(960, 640, 1016, 960, 56), (56, 160, 960, 640));
+        assert_eq!(fit_game_rect(960, 640, 1496, 640, 56), (296, 0, 960, 640));
     }
 }

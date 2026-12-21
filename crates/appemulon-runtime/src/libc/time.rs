@@ -90,7 +90,10 @@ pub fn fill_tm(m: &mut Machine, out: GuestPtr, t: i64) {
     for (i, v) in fields.iter().enumerate() {
         m.mem_mut().write_u32(out + i as u32 * 4, *v as i32 as u32);
     }
-    let utc = m.alloc_static_cstr("UTC");
+    if m.fw.libc.utc_str == 0 {
+        m.fw.libc.utc_str = m.alloc_static_cstr("UTC");
+    }
+    let utc = m.fw.libc.utc_str;
     m.mem_mut().write_u32(out + 40, utc);
 }
 

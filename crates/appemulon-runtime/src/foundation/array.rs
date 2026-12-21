@@ -366,7 +366,10 @@ fn object_at_index(m: &mut Machine) {
     let (this, _sel, idx): (Id, Sel, u32) = m.args();
     let items = &m.objc.host::<ArrayData>(this).map(|d| d.items.clone()).unwrap_or_default();
     match items.get(idx as usize) {
-        Some(o) => m.ret_u32(*o),
+        Some(o) => {
+            let r = if *o != NIL { let retained = objc::retain(m, *o); objc::autorelease(m, retained) } else { NIL };
+            m.ret_u32(r);
+        }
         None => range_exception(m, idx, items.len()),
     }
 }

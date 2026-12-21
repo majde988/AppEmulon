@@ -47,6 +47,8 @@ pub struct TextData {
     clears_on_insertion: bool,
     #[serde(default)]
     clear_pending: bool,
+    #[serde(default)]
+    data_detector_types: i32,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -393,6 +395,7 @@ pub fn replace_text(m: &mut Machine, v: Id, start: u32, len: u32, with: &str) {
     let mut out: Vec<u16> = units[..s].to_vec();
     out.extend(with.encode_utf16());
     out.extend_from_slice(&units[e..]);
+    forget_attributed_text(m, v);
     data(m, v).text = String::from_utf16_lossy(&out);
     data(m, v).caret = (s + with.encode_utf16().count()) as u32;
     data(m, v).selection = 0;
@@ -789,6 +792,62 @@ fn forget_attributed_placeholder(m: &mut Machine, this: Id) {
     }
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AttributedText {
+    value: Id,
+}
+
+fn forget_attributed_text(m: &mut Machine, this: Id) {
+    if let Some(a) = ext_take::<AttributedText>(m, this) {
+        objc::release(m, a.value);
+    }
+}
+
+fn attributed_text(m: &mut Machine) {
+    let (this, _sel): (Id, Sel) = m.args();
+    let stored = ext_get::<AttributedText>(m, this).map(|a| a.value).unwrap_or(NIL);
+    let r = if stored != NIL {
+        stored
+    } else {
+        let t = data(m, this).text.clone();
+        let s = new_autoreleased(m, &t);
+        let a = msg_class(m, "NSAttributedString", "alloc", &[]);
+        let a = msg(m, a, "initWithString:", &[s]);
+        objc::autorelease(m, a)
+    };
+    m.ret_u32(r);
+}
+
+fn set_attributed_text(m: &mut Machine) {
+    let (this, _sel, v): (Id, Sel, Id) = m.args();
+    let copy = if v == NIL { NIL } else { msg(m, v, "copy", &[]) };
+    let s = if copy == NIL {
+        String::new()
+    } else {
+        let raw = msg(m, copy, "string", &[]);
+        if raw == NIL {
+            String::new()
+        } else {
+            crate::foundation::string::try_to_rust(m, raw).unwrap_or_default()
+        }
+    };
+    let len = utf16_len(&s);
+    if copy == NIL {
+        forget_attributed_text(m, this);
+    } else {
+        let prev = std::mem::replace(&mut ext::<AttributedText>(m, this).value, copy);
+        objc::release(m, prev);
+    }
+    data(m, this).text = s;
+    data(m, this).caret = len;
+    data(m, this).selection = 0;
+    if data(m, this).is_view {
+        super::textkit::view_text_set(m, this);
+        update_content_size(m, this);
+    }
+    set_needs_display(m, this);
+}
+
 fn edit_tick(m: &mut Machine) {
     let v = m.fw.uikit.first_responder;
     if is_text_input(m, v) && data(m, v).editing {
@@ -873,6 +932,7 @@ fn set_text(m: &mut Machine) {
     let (this, _sel, t): (Id, Sel, Id) = m.args();
     let s = if t == NIL { String::new() } else { to_rust(m, t) };
     let len = utf16_len(&s);
+    forget_attributed_text(m, this);
     data(m, this).text = s;
     data(m, this).caret = len;
     data(m, this).selection = 0;
@@ -887,6 +947,7 @@ pub fn adopt_storage_text(m: &mut Machine, v: Id, text: &str) {
     if !is_text_input(m, v) || data(m, v).text == text {
         return;
     }
+    forget_attributed_text(m, v);
     let len = utf16_len(text);
     let d = data(m, v);
     d.text = text.to_string();
@@ -999,6 +1060,7 @@ bool_prop!(clears_on_begin, set_clears_on_begin, clears_on_begin);
 bool_prop!(editable, set_editable, editable);
 bool_prop!(adjusts, set_adjusts, adjusts);
 int_prop!(spell_checking, set_spell_checking, spell_checking);
+int_prop!(data_detector_types, set_data_detector_types, data_detector_types);
 bool_prop!(clears_on_insertion, set_clears_on_insertion, clears_on_insertion);
 
 fn text_input_view(m: &mut Machine) {
@@ -1192,6 +1254,7 @@ fn release_text(m: &mut Machine, this: Id) {
         m.fw.uikit.first_responder = NIL;
         hide_keyboard(m);
     }
+    forget_attributed_text(m, this);
     if let Some(d) = ext_take::<TextData>(m, this) {
         crate::foundation::util::release_all(m, &[d.font, d.color, d.background, d.input_view, d.accessory, d.left_view, d.right_view]);
     }
@@ -1345,6 +1408,8 @@ pub const VIEW_CATEGORY: &[(&str, crate::HostFn)] = &[("endEditing:", end_editin
 const COMMON: &[(&str, crate::HostFn)] = &[
     ("text", text),
     ("setText:", set_text),
+    ("attributedText", attributed_text),
+    ("setAttributedText:", set_attributed_text),
     ("font", font),
     ("setFont:", set_font),
     ("textColor", text_color),
@@ -1426,6 +1491,8 @@ const VIEW: &[(&str, crate::HostFn)] = &[
     ("initWithCoder:", view_init_with_coder),
     ("isEditable", editable),
     ("setEditable:", set_editable),
+    ("dataDetectorTypes", data_detector_types),
+    ("setDataDetectorTypes:", set_data_detector_types),
     ("selectedRange", selected_range),
     ("setSelectedRange:", set_selected_range),
     ("scrollRangeToVisible:", scroll_range),

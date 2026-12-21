@@ -363,7 +363,12 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("_pthread_getschedparam", pthread_getschedparam),
     ("_pthread_atfork", pthread_atfork),
     ("_pthread_kill", pthread_kill),
+    ("_pthread_main_np", pthread_main_np),
 ];
+
+fn pthread_main_np(m: &mut Machine) {
+    m.ret_i32(if thread::is_main(m) { 1 } else { 0 });
+}
 
 const EINVAL: i32 = 22;
 

@@ -1,4 +1,4 @@
-use super::string::{new_autoreleased, path_append, to_rust};
+use super::string::{get_or_constant, new_autoreleased, path_append, to_rust};
 use crate::objc::{self, alloc_object, ClassTemplate, Class, Id, Sel, NIL};
 use crate::Machine;
 use crate::objc::msg;
@@ -108,7 +108,7 @@ fn all_bundles(m: &mut Machine) {
 fn sub_path(m: &mut Machine, name: &str) {
     let (this, _sel): (Id, Sel) = m.args();
     let p = path_append(&root_of(m, this), name);
-    let r = new_autoreleased(m, &p);
+    let r = get_or_constant(m, &p);
     m.ret_u32(r);
 }
 
@@ -155,7 +155,7 @@ fn init_with_path(m: &mut Machine) {
 fn bundle_path(m: &mut Machine) {
     let (this, _sel): (Id, Sel) = m.args();
     let p = root_of(m, this);
-    let r = new_autoreleased(m, &p);
+    let r = get_or_constant(m, &p);
     m.ret_u32(r);
 }
 
@@ -177,19 +177,19 @@ fn executable_path(m: &mut Machine) {
     let (this, _sel): (Id, Sel) = m.args();
     if is_main(m, this) {
         let p = m.fs.guest_executable_path();
-        let r = new_autoreleased(m, &p);
+        let r = get_or_constant(m, &p);
         m.ret_u32(r);
         return;
     }
     let info = bundle_info(m, this);
-    let key = new_autoreleased(m, "CFBundleExecutable");
+    let key = get_or_constant(m, "CFBundleExecutable");
     let exe = if info == NIL { NIL } else { super::dictionary::get(m, info, key) };
     let r = if exe == NIL {
         NIL
     } else {
         let name = to_rust(m, exe);
         let full = path_append(&root_of(m, this), &name);
-        if m.fs.resolve(&full).is_some_and(|h| h.host.exists()) { new_autoreleased(m, &full) } else { NIL }
+        if m.fs.resolve(&full).is_some_and(|h| h.host.exists()) { get_or_constant(m, &full) } else { NIL }
     };
     m.ret_u32(r);
 }
@@ -463,6 +463,7 @@ fn bundle_info(m: &mut Machine, this: Id) -> Id {
         Some(v @ plist::Value::Dictionary(_)) => super::plist::from_plist(m, &v, false),
         _ => super::dictionary::new_dict(m, &[]),
     };
+    m.objc.refcounts.remove(&d);
     if let Some(b) = m.objc.host_mut::<BundleData>(this) {
         b.info = d;
     }
@@ -486,12 +487,12 @@ fn bundle_identifier(m: &mut Machine) {
     let (this, _sel): (Id, Sel) = m.args();
     if is_main(m, this) {
         let id = m.bundle.identifier().to_string();
-        let r = new_autoreleased(m, &id);
+        let r = get_or_constant(m, &id);
         m.ret_u32(r);
         return;
     }
     let d = bundle_info(m, this);
-    let key = new_autoreleased(m, "CFBundleIdentifier");
+    let key = get_or_constant(m, "CFBundleIdentifier");
     let r = super::dictionary::get(m, d, key);
     m.ret_u32(r);
 }

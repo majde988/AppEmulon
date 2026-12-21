@@ -31,6 +31,14 @@ fn time_zone_copy_default(m: &mut Machine) {
     m.ret_u32(r);
 }
 
+fn time_zone_reset_system(_m: &mut Machine) {}
+
+fn time_zone_get_name(m: &mut Machine) {
+    let (tz,): (Id,) = m.args();
+    let r = if tz == NIL { NIL } else { objc::msg(m, tz, "name", &[]) };
+    m.ret_u32(r);
+}
+
 fn absolute_time_get_gregorian_date(m: &mut Machine) {
     use chrono::{Datelike, Timelike};
     let (dest, (at, tz)): (GuestPtr, (f64, Id)) = m.args_stret();
@@ -261,6 +269,8 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("_CFTimeZoneCreateWithTimeIntervalFromGMT", time_zone_create_from_gmt),
     ("_CFTimeZoneCopySystem", time_zone_copy_system),
     ("_CFTimeZoneCopyDefault", time_zone_copy_default),
+    ("_CFTimeZoneResetSystem", time_zone_reset_system),
+    ("_CFTimeZoneGetName", time_zone_get_name),
     ("_CFRelease", cf_release),
     ("_CFRetain", cf_retain),
     ("_CFAutorelease", cf_autorelease),
